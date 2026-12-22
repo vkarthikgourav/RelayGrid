@@ -141,3 +141,46 @@ RelayGrid separates worker registration from worker availability.
 ### Important Distinction
 
 A registered worker is not necessarily available, and an available worker is not guaranteed to accept an assignment. The worker makes the final capacity decision when it receives an assignment request.
+
+
+## Worker Heartbeat and Failure Detection
+
+### 1. Purpose
+
+RelayGrid uses periodic heartbeats to monitor worker connectivity and detect potentially disconnected workers.
+
+### 2. Heartbeat Mechanism
+
+- Each registered worker sends a heartbeat to the Control Plane every 5 seconds.
+- The Control Plane records the timestamp of the most recently received heartbeat.
+- Heartbeats indicate that the worker is communicating with the Control Plane.
+
+### 3. Failure Detection
+
+- If the Control Plane does not receive a heartbeat for 15 seconds, the worker is marked `UNAVAILABLE`.
+- An unavailable worker is excluded from new job scheduling.
+- Its registration record is retained.
+- Missing heartbeats are treated as suspected connectivity or process failure, not definitive proof of a crash.
+
+### 4. Automatic Recovery
+
+When a worker resumes sending heartbeats:
+
+- The Control Plane updates its last heartbeat timestamp.
+- The worker can automatically become eligible for scheduling again.
+- The worker must still satisfy registration and connectivity requirements.
+- Actual execution capacity is determined by the worker when it receives an assignment.
+
+### 5. Initial MVP Configuration
+
+| Parameter | Value |
+|---|---:|
+| Heartbeat interval | 5 seconds |
+| Failure detection timeout | 15 seconds |
+| Recovery | Automatic |
+
+These values are configurable design defaults and may be adjusted during testing.
+
+### 6. Future Considerations
+
+Heartbeat monitoring does not guarantee that an assigned job has completed or that a worker has stopped executing it. Assignment reconciliation and recovery will be handled separately.
