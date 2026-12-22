@@ -1,51 +1,183 @@
-## Worker Registration and Identity
+# RelayGrid — Technical Specification
 
-### 1. Overview
+**Version:** 1.0  
+**Project status:** Design finalized; implementation pending  
+**Target MVP:** December 31, 2026
 
-RelayGrid uses a persistent worker identity system to uniquely identify each Worker Agent within the cluster.
+---
 
-Every worker automatically generates its identity during its first startup and stores it locally. The same identity is reused across subsequent restarts.
+## 1. Project Overview
 
-The Control Plane uses this identity to recognize workers, maintain their registration records, and prevent duplicate worker entries.
+RelayGrid is a lightweight, self-hosted distributed batch workload orchestration system designed for small engineering teams.
 
-### 2. Worker Identity
+It allows a centralized Control Plane to accept computational jobs, schedule them across multiple independent Worker Agents, and track their execution and results.
 
-Each Worker Agent must have a unique, automatically generated `worker_id`.
+The primary objective is to explore practical distributed systems concepts, including concurrency, networking, scheduling, worker coordination, failure detection, and job execution.
 
-**Identity requirements:**
+RelayGrid is not intended to be a Kubernetes replacement or a general-purpose container orchestration platform.
 
-- A worker ID is generated automatically during the first startup.
-- The generated ID is persisted in local storage.
-- The same ID must be reused after normal restarts.
-- Each worker instance must maintain its own identity storage.
-- A worker must not silently generate a new identity if its identity file is missing or unreadable. It should handle this situation explicitly.
-- A new identity is generated only when the worker is intentionally initialized as a new worker.
+## 2. Problem Statement
+
+Small engineering teams may have multiple computers with unused computational resources but lack a lightweight system to distribute computational workloads across them.
+
+Running jobs manually on individual machines makes workload distribution, execution tracking, and resource coordination difficult.
+
+RelayGrid addresses this by providing a centralized system that manages jobs and distributes them to registered workers.
+
+## 3. Goals and Non-Goals
+
+### 3.1 Goals
+
+- Accept computational jobs through an HTTP API.
+- Register and manage multiple workers.
+- Distribute jobs across eligible workers.
+- Execute supported batch tasks.
+- Track job execution and results.
+- Handle worker availability and local capacity.
+- Develop a foundation for failure recovery and automatic retries.
+
+### 3.2 Non-Goals
+
+The initial project will not attempt to provide:
+
+- Kubernetes-level orchestration.
+- Arbitrary remote shell command execution.
+- General-purpose long-running service management.
+- GPU scheduling.
+- Multi-region deployment.
+- High availability through multiple Control Plane replicas.
+- Production-grade container isolation.
+
+## 4. Workload Model
+
+RelayGrid will initially support distributed computational batch tasks.
+
+A batch job is submitted, executed, and completed with a result.
+
+### Initial workload: Prime Count
+
+The first supported task type will be `prime_count`.
+
+Example input:
+
+```json
+{
+  "task_type": "prime_count",
+  "input": {
+    "limit": 1000000
+  }
+}
+```
+
+Expected result:
+
+```json
+{
+  "prime_count": 78498
+}
+```
+
+This workload is deterministic, CPU-oriented, and does not require external datasets or services.
+
+Additional task types may be introduced later.
+
+## 5. System Architecture
+
+RelayGrid uses a centralized Control Plane and multiple independent Worker Agents.
+
+### 5.1 Control Plane
+
+The Control Plane is the central authority responsible for job management and worker coordination.
+
+Its logical components are:
+
+| Component | Responsibility |
+|---|---|
+| HTTP API Server | Receives user requests and exposes APIs |
+| Job Manager | Creates jobs and manages lifecycle transitions |
+| Scheduler | Selects workers and dispatches assignments |
+| Worker Registry | Stores worker identities, capabilities, and availability |
+| Job Store | Stores jobs and assignment records |
+
+The Scheduler is an internal component of the Control Plane, not a separate service.
+
+### 5.2 Worker Agent
+
+Each Worker Agent runs as an independent Go process.
+
+Its components are:
+
+| Component | Responsibility |
+|---|---|
+| HTTP Server | Receives assignments and cancellation requests |
+| Identity Manager | Loads or initializes persistent worker identity |
+| Capacity Manager | Accepts or rejects assignments |
+| Task Executor | Executes supported task handlers |
+| Result Reporter | Reports execution events and results |
+| Heartbeat Sender | Reports worker liveness |
+
+### 5.3 Execution Flow
+
+1. A user submits a job to the Control Plane.
+2. The Job Manager creates a `PENDING` job.
+3. The Scheduler selects an eligible registered worker.
+4. The Control Plane sends an assignment to the worker.
+5. The worker checks local capacity and accepts or rejects the assignment.
+6. An accepted assignment is executed by the Task Executor.
+7. The worker reports execution results.
+8. The Control Plane validates the report and updates the job.
+9. The user retrieves the job status and result through the API.
+
+## 6. Communication Model
+
+RelayGrid uses a **push-based communication model**.
+
+The Control Plane actively sends assignments to workers.
+
+### Initial Transport
+
+- HTTP
+- JSON payloads
+- Go standard library `net/http`
+
+gRPC may be considered in a later version.
+
+### Networking Assumption
+
+Workers must expose reachable HTTP endpoints so the Control Plane can contact them.
+
+The initial development environment will use localhost and local-network communication.
+
+NAT traversal and worker-initiated persistent connections are outside the initial scope.
+
+## 7. Worker Identity and Registration
+
+### 7.1 Worker Identity
+
+Every worker receives an automatically generated, permanent worker ID.
+
+The ID is stored locally in an identity file.
 
 Example:
 
 ```text
-Worker ID: worker-a8f31c
-Name: linux-worker-01
+worker-data/
+└── worker-id
 ```
 
-The worker ID is the primary identifier. The human-readable name is optional and can be changed without changing the worker's identity.
+The ID must persist across normal restarts.
 
-### 3. Registration Information
+If the identity file is missing or unreadable, the worker must handle the condition explicitly. It must not silently generate a replacement identity during normal startup.
 
-When a Worker Agent starts, it registers itself with the Control Plane.
+A new identity is generated only when intentionally initializing a new worker.
 
-The registration request contains:
+### 7.2 Registration
 
-| Field | Description |
-|---|---|
-| `worker_id` | Persistent unique worker identifier |
-| `name` | Optional human-readable worker name |
-| `hostname` | Host machine name |
-| `endpoint` | HTTP endpoint used by the Control Plane to contact the worker |
-| `cpu_cores` | Number of CPU cores reported by the worker |
-| `supported_tasks` | List of task types supported by the worker |
+Endpoint:
 
-Example registration request:
+`POST /api/v1/workers/register`
+
+Example payload:
 
 ```json
 {
@@ -60,127 +192,454 @@ Example registration request:
 }
 ```
 
-### 4. Registration Endpoint
+Registration fields:
 
-The Control Plane exposes an HTTP endpoint for worker registration.
+- Worker ID
+- Optional human-readable name
+- Hostname
+- Reachable HTTP endpoint
+- CPU core count
+- Supported task types
 
-**Proposed endpoint:**
+### 7.3 Re-registration
 
-`POST /workers/register`
+If a worker registers using an existing worker ID, the Control Plane updates the existing registration record.
 
-The Worker Agent sends its registration information to this endpoint.
+The worker ID remains unchanged. Other registration details may be updated.
 
-The Control Plane validates the registration request and responds with an appropriate success or error response.
+Registration and availability are separate concepts:
 
-### 5. Idempotent Registration
+- Registered: the Control Plane has a worker record.
+- Available: the worker is currently eligible for scheduling.
 
-RelayGrid follows an update-existing-registration approach.
+Disconnected or busy workers remain registered but may be unavailable.
 
-When the Control Plane receives a registration request:
+Simultaneous processes using the same worker ID will require registration-session or generation safeguards in a later reliability milestone.
 
-1. It checks whether the supplied `worker_id` already exists.
-2. If the ID is new, it creates a worker record.
-3. If the ID already exists, it updates the existing worker record.
-4. It must not create a second worker record for the same identity.
+## 8. Worker Capacity Management
 
-This makes registration idempotent and allows workers to restart without creating duplicate entries.
+Workers independently decide whether they can accept an assignment.
 
-### 6. Worker Registration Lifecycle
+The Control Plane does not initially maintain detailed live capacity reports.
 
-The initial registration flow is:
+When an assignment arrives:
 
-1. Worker Agent starts.
-2. It loads its persisted worker identity.
-3. It collects its registration information.
-4. It sends a registration request to the Control Plane.
-5. The Control Plane validates the request.
-6. The Control Plane creates or updates the worker record.
-7. The Control Plane acknowledges registration.
-8. The worker becomes eligible for job scheduling, subject to availability and task compatibility.
+1. The worker checks local capacity.
+2. It atomically reserves an execution slot if capacity is available.
+3. It accepts the assignment.
+4. Otherwise, it rejects the assignment without starting execution.
 
-### 7. Design Considerations
+Atomic reservation prevents concurrent requests from overcommitting worker capacity.
 
-- Worker identity must remain stable across normal restarts.
-- Registration must not create duplicate records.
-- The Control Plane remains the authority for worker registration records.
-- The worker endpoint must be reachable by the Control Plane for push-based job dispatch.
-- Re-registration must not automatically imply that an old worker process has stopped.
+If a worker rejects an assignment, the Scheduler may try another eligible worker.
 
-**Future consideration:** Multiple simultaneous processes using the same worker identity will require registration sessions or instance-generation identifiers. This will prevent an outdated worker process from interfering with a newer instance.
+If no worker accepts, the job remains pending.
 
-### 8. Initial MVP Scope
+## 9. Worker Availability and Heartbeats
 
-The initial implementation will support:
+The initial heartbeat policy is:
 
-- Automatic worker ID generation.
-- Persistent local identity storage.
-- Worker registration through HTTP.
-- Creation of new worker records.
-- Updating existing worker records.
-- Duplicate registration prevention.
+- Heartbeat interval: 5 seconds.
+- Availability timeout: 15 seconds without a heartbeat.
 
-Advanced authentication, registration leases, concurrent-instance protection, and heartbeat-based failure detection are deferred to later development milestones.
+When the timeout is exceeded, the Control Plane marks the worker `UNAVAILABLE`.
 
-## Worker Registration and Availability
+The worker registration record is retained.
 
-RelayGrid separates worker registration from worker availability.
+When heartbeats resume, the worker may become eligible for scheduling again, subject to its registration and availability checks.
 
-**Registration** indicates that the Control Plane knows a worker and maintains its registration record.
+A missed heartbeat indicates suspected failure or connectivity loss. It does not prove that an executing task has failed.
 
-**Availability** indicates whether a registered worker is currently eligible to receive new job assignments.
+## 10. Job Lifecycle
 
-### Availability Rules
+A Job represents the user's requested computation.
 
-- A successfully registered worker is initially considered available, subject to successful registration and connectivity.
-- A busy or capacity-constrained worker may be unavailable for new assignments.
-- A disconnected worker remains registered but is marked unavailable.
-- The Control Plane must not delete a worker's registration record merely because of a temporary disconnection.
-- When a disconnected worker reconnects, it can register again using its existing worker ID.
-- The Control Plane updates the existing worker record instead of creating a duplicate.
+A Job ID uniquely identifies it throughout its lifetime.
 
-### Important Distinction
+### 10.1 Job States
 
-A registered worker is not necessarily available, and an available worker is not guaranteed to accept an assignment. The worker makes the final capacity decision when it receives an assignment request.
+| State | Meaning |
+|---|---|
+| `PENDING` | Waiting for scheduling or retry |
+| `ASSIGNED` | A worker accepted an assignment |
+| `RUNNING` | The worker started execution |
+| `CANCELLING` | Cancellation is in progress |
+| `SUCCEEDED` | A valid successful result was accepted |
+| `FAILED` | Permanent failure or retry exhaustion |
+| `CANCELLED` | Cancellation was confirmed |
 
+### 10.2 Job State Transitions
 
-## Worker Heartbeat and Failure Detection
+- `PENDING → ASSIGNED`: worker accepts assignment.
+- `ASSIGNED → RUNNING`: worker reports execution start.
+- `ASSIGNED → PENDING`: assignment is explicitly rejected before execution.
+- `RUNNING → PENDING`: controlled retry after a confirmed recoverable failure.
+- `RUNNING → SUCCEEDED`: valid result accepted.
+- `RUNNING → FAILED`: permanent failure or retry exhaustion.
+- `PENDING → CANCELLED`: cancellation before assignment.
+- `ASSIGNED/RUNNING → CANCELLING`: cancellation requested.
+- `CANCELLING → CANCELLED`: cancellation confirmed and no active execution remains.
 
-### 1. Purpose
+Terminal states are `SUCCEEDED`, `FAILED`, and `CANCELLED`.
 
-RelayGrid uses periodic heartbeats to monitor worker connectivity and detect potentially disconnected workers.
+Terminal jobs cannot return to active states.
 
-### 2. Heartbeat Mechanism
+### 10.3 Job Invariants
 
-- Each registered worker sends a heartbeat to the Control Plane every 5 seconds.
-- The Control Plane records the timestamp of the most recently received heartbeat.
-- Heartbeats indicate that the worker is communicating with the Control Plane.
+1. Every job has a unique Job ID.
+2. Only the Control Plane authoritatively changes job state.
+3. Terminal job states are immutable.
+4. A job can have multiple execution attempts.
+5. Only one valid result can win the terminal transition.
+6. Uncertain delivery must not be treated as confirmed rejection.
 
-### 3. Failure Detection
+## 11. Assignment Lifecycle
 
-- If the Control Plane does not receive a heartbeat for 15 seconds, the worker is marked `UNAVAILABLE`.
-- An unavailable worker is excluded from new job scheduling.
-- Its registration record is retained.
-- Missing heartbeats are treated as suspected connectivity or process failure, not definitive proof of a crash.
+An Assignment represents one execution attempt of a job on a particular worker.
 
-### 4. Automatic Recovery
+Every assignment has a unique Assignment ID.
 
-When a worker resumes sending heartbeats:
+A job may have multiple assignments over time.
 
-- The Control Plane updates its last heartbeat timestamp.
-- The worker can automatically become eligible for scheduling again.
-- The worker must still satisfy registration and connectivity requirements.
-- Actual execution capacity is determined by the worker when it receives an assignment.
+### 11.1 Assignment States
 
-### 5. Initial MVP Configuration
+| State | Meaning |
+|---|---|
+| `OFFERED` | Assignment dispatched; response pending |
+| `ACCEPTED` | Worker accepted |
+| `RUNNING` | Execution started |
+| `SUCCEEDED` | Worker reported success |
+| `FAILED` | Worker reported failure |
+| `REJECTED` | Worker rejected before execution |
+| `CANCEL_REQUESTED` | Cancellation request sent |
+| `CANCELLED` | Worker confirmed stopped |
+| `CANCEL_UNCONFIRMED` | Cancellation could not be confirmed |
+| `SUPERSEDED` | Another assignment won the job |
 
-| Parameter | Value |
-|---|---:|
-| Heartbeat interval | 5 seconds |
-| Failure detection timeout | 15 seconds |
-| Recovery | Automatic |
+Each assignment records its Job ID, Assignment ID, Worker ID, attempt number, state, and relevant timestamps.
 
-These values are configurable design defaults and may be adjusted during testing.
+The Control Plane validates both Job ID and Assignment ID when receiving worker events or results.
 
-### 6. Future Considerations
+Workers must handle duplicate delivery of the same accepted Assignment ID idempotently.
 
-Heartbeat monitoring does not guarantee that an assigned job has completed or that a worker has stopped executing it. Assignment reconciliation and recovery will be handled separately.
+## 12. HTTP API Specification
+
+All API endpoints use the `/api/v1` prefix.
+
+### 12.1 Control Plane API
+
+| Method | Endpoint | Purpose |
+|---|---|---|
+| `POST` | `/api/v1/jobs` | Submit a job |
+| `GET` | `/api/v1/jobs` | List jobs |
+| `GET` | `/api/v1/jobs/{job_id}` | Retrieve job status and result |
+| `POST` | `/api/v1/jobs/{job_id}/cancel` | Request cancellation |
+| `POST` | `/api/v1/workers/register` | Register or update a worker |
+| `POST` | `/api/v1/workers/{worker_id}/heartbeat` | Receive heartbeat |
+| `POST` | `/api/v1/assignments/{assignment_id}/accepted` | Receive acceptance |
+| `POST` | `/api/v1/assignments/{assignment_id}/rejected` | Receive rejection |
+| `POST` | `/api/v1/assignments/{assignment_id}/started` | Receive execution start |
+| `POST` | `/api/v1/assignments/{assignment_id}/result` | Receive result or failure |
+
+### 12.2 Worker API
+
+Each worker hosts the following endpoints:
+
+| Method | Endpoint | Purpose |
+|---|---|---|
+| `POST` | `/api/v1/assignments` | Receive an assignment |
+| `POST` | `/api/v1/assignments/{assignment_id}/cancel` | Receive cancellation request |
+
+### 12.3 HTTP Status Codes
+
+| Status | Meaning |
+|---|---|
+| `200 OK` | Request successfully processed |
+| `201 Created` | Resource created |
+| `202 Accepted` | Request accepted for asynchronous processing |
+| `400 Bad Request` | Invalid request |
+| `404 Not Found` | Resource not found |
+| `409 Conflict` | Invalid state transition or conflicting operation |
+| `503 Service Unavailable` | Service temporarily unavailable |
+
+### 12.4 Error Response Format
+
+```json
+{
+  "error": {
+    "code": "INVALID_JOB_INPUT",
+    "message": "The task input is invalid."
+  }
+}
+```
+
+The API will use consistent error codes and messages.
+
+## 13. Failure Handling and Recovery
+
+Distributed communication can fail independently of task execution.
+
+A lost HTTP response does not prove that the worker rejected or failed to receive an assignment.
+
+### 13.1 Failure Scenarios
+
+| Scenario | Expected behavior |
+|---|---|
+| Worker rejects assignment | Try another eligible worker |
+| Worker has no capacity | Keep job pending and try another worker |
+| Worker misses heartbeats | Mark unavailable |
+| Assignment response is lost | Reconcile assignment outcome |
+| Confirmed recoverable execution failure | Apply retry policy |
+| Permanent task failure | Mark job failed |
+| Duplicate result arrives | Validate assignment and terminal state |
+| Concurrent valid results arrive | Atomically accept one |
+| Cancellation cannot be confirmed | Retain unresolved assignment for reconciliation |
+
+### 13.2 Assignment Reconciliation
+
+When assignment delivery or execution outcome is uncertain, the Control Plane must reconcile before deciding whether another attempt is safe.
+
+Assignment IDs allow the Control Plane and worker to identify individual attempts.
+
+The system must not assume exactly-once execution.
+
+A worker may complete computation and crash before reporting the result. Another worker may subsequently execute the same job.
+
+RelayGrid aims for single-winner result acceptance, not guaranteed single execution.
+
+### 13.3 Retry Policy
+
+The global retry configuration is fixed initially.
+
+- Maximum retries: 3.
+- Maximum total attempts: 4.
+- Backoff: exponential.
+- Retry delays: 2 seconds, 4 seconds, and 8 seconds.
+- Retry only confirmed recoverable failures.
+- Permanent failures do not trigger retries.
+- Exhausted retries result in `FAILED`.
+- Uncertain outcomes require reconciliation before retry.
+
+A retry creates a new Assignment ID while retaining the original Job ID.
+
+Jitter may be added in a later version.
+
+### 13.4 Cancellation Policy
+
+- Pending jobs can be cancelled immediately.
+- Active assignments receive cancellation requests.
+- Cancellation is cooperative.
+- Workers stop at safe execution points.
+- Repeated cancellation requests are idempotent.
+- Cancellation is not considered successful until confirmed.
+- Unconfirmed cancellation retains assignment information for later reconciliation.
+- A disconnected worker that reconnects with an active assignment should receive the outstanding cancellation request again.
+- Completed jobs cannot be cancelled.
+
+If a job is already `SUCCEEDED` or `FAILED`, the Control Plane rejects cancellation.
+
+### 13.5 Concurrent Result Handling
+
+When multiple assignments produce valid results for the same job, the Control Plane accepts the first valid result that successfully performs the atomic terminal transition.
+
+Later results cannot overwrite the terminal job state.
+
+The Control Plane may request cancellation of other active assignments.
+
+If cancellation cannot be confirmed, their assignment records remain available for reconciliation.
+
+## 14. Data Model
+
+The initial implementation will use in-memory storage.
+
+### Job
+
+| Field | Description |
+|---|---|
+| `ID` | Unique Job ID |
+| `TaskType` | Type of computation |
+| `Input` | Task input |
+| `Status` | Current job state |
+| `AttemptCount` | Total execution attempts |
+| `Result` | Successful output, if available |
+| `Error` | Failure information, if available |
+| `CreatedAt` | Creation timestamp |
+| `UpdatedAt` | Last update timestamp |
+
+### Worker
+
+| Field | Description |
+|---|---|
+| `ID` | Persistent Worker ID |
+| `Name` | Optional display name |
+| `Hostname` | Machine hostname |
+| `Endpoint` | Worker HTTP endpoint |
+| `CPUCores` | Reported CPU core count |
+| `SupportedTasks` | Supported task types |
+| `Status` | Availability state |
+| `LastHeartbeat` | Most recent heartbeat |
+
+### Assignment
+
+| Field | Description |
+|---|---|
+| `ID` | Unique Assignment ID |
+| `JobID` | Associated Job ID |
+| `WorkerID` | Assigned Worker ID |
+| `AttemptNumber` | Execution attempt number |
+| `Status` | Assignment state |
+| `CreatedAt` | Assignment creation time |
+| `UpdatedAt` | Last update time |
+
+These models may evolve during implementation.
+
+## 15. Non-Functional Requirements
+
+### Performance
+
+The system should support multiple concurrent jobs and workers without blocking unrelated job operations unnecessarily.
+
+### Reliability
+
+State transitions must be validated. Duplicate events and requests should not corrupt job state.
+
+### Maintainability
+
+Code should be organized into packages with clear responsibilities.
+
+### Portability
+
+The Go applications should be compatible with Windows and Linux.
+
+### Observability
+
+The initial system should provide useful logs for job creation, worker registration, assignment, execution, and failures.
+
+### Security
+
+The initial prototype assumes a trusted local development network. Production deployment requires authentication, authorization, secure transport, and stronger input validation.
+
+## 16. MVP Scope
+
+### v0.1 — Core Working Prototype
+
+- Control Plane executable.
+- Worker Agent executable.
+- HTTP/JSON communication.
+- Job submission and status APIs.
+- Worker registration and persistent identity.
+- Multiple independent workers.
+- Worker-side capacity acceptance and rejection.
+- Push-based job dispatch.
+- `prime_count` execution.
+- Result reporting.
+- In-memory storage.
+- Basic validation and error handling.
+- Graceful shutdown.
+- Unit and integration tests.
+
+### v0.2 — Reliability
+
+- Heartbeat-based failure detection.
+- Automatic retry and exponential backoff.
+- Assignment reconciliation.
+- Cooperative cancellation.
+- Duplicate assignment handling.
+- More extensive failure testing.
+
+### v0.3 — Persistence
+
+- Database-backed job storage.
+- Persistent worker and assignment records.
+- Control Plane restart recovery.
+- Execution history.
+
+### Future Scope
+
+- gRPC transport.
+- Docker-based execution isolation.
+- Metrics and monitoring.
+- Authentication and authorization.
+- Resource-aware scheduling.
+- Multiple Control Plane replicas.
+- Additional task types.
+
+## 17. Development Environment
+
+Initial development will use multiple Go processes on one Windows 11 machine.
+
+| Process | Address |
+|---|---|
+| Control Plane | `localhost:8080` |
+| Worker A | `localhost:8081` |
+| Worker B | `localhost:8082` |
+
+Each process runs independently with its own memory space and HTTP endpoint.
+
+Virtual machines are not required for the initial prototype.
+
+Linux and multi-machine testing can be introduced later using WSL2, virtual machines, or separate computers.
+
+## 18. Development Milestones
+
+| Date | Milestone | Expected outcome |
+|---|---|---|
+| Dec 23 | Project foundation | Module, structure, core models, configuration |
+| Dec 24 | Control Plane API | Job submission and status |
+| Dec 25 | Worker registration | Persistent identity and registry |
+| Dec 26 | Scheduler | Worker selection and dispatch |
+| Dec 27 | Task execution | Prime counting and result reporting |
+| Dec 28 | Multi-worker integration | Concurrent execution across workers |
+| Dec 29 | Reliability basics | Shutdown and error handling |
+| Dec 30 | Testing | Unit and integration tests |
+| Dec 31 | Project presentation | README, architecture diagram, demo |
+
+## 19. Initial Testing Strategy
+
+### Unit Tests
+
+- Job creation and state transitions.
+- Worker registration and re-registration.
+- Worker identity persistence.
+- Capacity acceptance and rejection.
+- Prime-count correctness.
+- Retry-delay calculation.
+- Input validation.
+
+### Integration Tests
+
+- Submit a job through the Control Plane.
+- Register multiple workers.
+- Dispatch a job to a worker.
+- Execute the task.
+- Receive and validate the result.
+- Query the final job status.
+- Run multiple jobs concurrently.
+
+### Failure Tests
+
+- Worker unavailable during dispatch.
+- Worker rejects an assignment.
+- Duplicate assignment delivery.
+- Duplicate result reporting.
+- Concurrent result submissions.
+- Control Plane and worker shutdown behavior.
+
+Advanced failure-recovery tests will be expanded in v0.2.
+
+## 20. Design Principles
+
+RelayGrid will follow these principles throughout implementation:
+
+1. The Control Plane is the authoritative source of job state.
+2. Jobs and assignments have separate identities.
+3. State transitions must be explicit and validated.
+4. Concurrent state updates must be safe.
+5. Communication failure must be distinguished from execution failure.
+6. Workers manage their own local execution capacity.
+7. Components should have clear and independent responsibilities.
+8. Build the smallest working system before adding advanced infrastructure.
+
+---
+
+**End of RelayGrid Technical Specification v1.0**
