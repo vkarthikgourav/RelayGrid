@@ -7,5 +7,5 @@ type Worker struct{
 	Endpoint string 
 	CPUCores int 
 	SupportedTasks []string 
-	Available bool
+	Status Status
 }
