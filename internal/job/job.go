@@ -6,7 +6,7 @@ type Job struct{
 	ID string
 	TaskType string 
 	Payload []byte
-	Status string 
+	Status Status 
 	CreatedAt time.Time
 }
 
